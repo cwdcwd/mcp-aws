@@ -7,7 +7,14 @@
 - `src/redact.ts`: log redaction for key ids, session tokens, secrets and bearer tokens.
 - `src/main.ts`: env-driven entry point (see header comment for variables).
 
+## Read-only ops
+- Identity: `GetCallerIdentity`.
+- CloudWatch Logs (fleet-ops-n37.31.11, Layer 1): `StartQuery`, `GetQueryResults`, `StopQuery`, `FilterLogEvents`, `DescribeLogGroups`.
+- Logs guardrails, enforced before any STS or Logs call: a profile reaches Logs only if `MCP_AWS_LOG_GROUPS_FILE` lists log groups for it (deny by default, including DescribeLogGroups); group names must be on that list; time windows are epoch seconds, ordered, at most 7 days, not beyond 60 s in the future; result limits capped (1000 events/rows, 50 group names); query ids match `^[A-Za-z0-9-]{1,64}$`; responses are trimmed to named fields.
+- IAM for these ops is Layer 2 (owner action), not part of this code.
+
 ## Dependencies (owner-approved, pinned, save-exact)
+- `@aws-sdk/client-cloudwatch-logs@3.1165.0` (added for the Logs ops, fleet-ops-n37.31.11 Layer 1; owner green-light on that bead covers it)
 - `@modelcontextprotocol/sdk@1.32.2`
 - `@aws-sdk/client-sts@3.1165.0`
 - `@aws-sdk/credential-provider-ini@3.973.28` (added 2026-11-12 for the profile-chained base credentials; owner-approved as part of the gateway-key rework)

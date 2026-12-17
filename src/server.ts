@@ -77,7 +77,7 @@ export function createMcpServer(opts: ServerOptions): Server {
     if (msg.method === "tools/list") {
       return send(res, 200, { jsonrpc: "2.0", id, result: { tools: [{
         name: TOOL,
-        description: "Invoke a read-only AWS operation under a fleet-allowed (account, profile). Auth happens at the gateway.",
+        description: "Invoke a read-only AWS operation under a fleet-allowed (account, profile). Ops: GetCallerIdentity; CloudWatch Logs StartQuery, GetQueryResults, StopQuery, FilterLogEvents, DescribeLogGroups (log groups must be allowlisted per profile; time windows bounded to 7 days). Auth happens at the gateway.",
         inputSchema: { type: "object", required: ["account", "profile", "op"], properties: {
           account: { type: "string", pattern: "^\\d{12}$" },
           profile: { type: "string" },
