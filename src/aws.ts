@@ -56,6 +56,22 @@ export const LOGS_LIMITS = {
   maxPrefixChars: 512,
 };
 
+// Fail closed on shape: every value must be an array of non-empty strings. A
+// bare string would make includes() a substring match over the group name.
+export function parseLogGroupMap(raw: unknown): Record<string, string[]> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("MCP_AWS_LOG_GROUPS_FILE must be a JSON object");
+  }
+  const out: Record<string, string[]> = {};
+  for (const [profile, groups] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(groups) || !groups.every((g) => typeof g === "string" && g.length > 0)) {
+      throw new Error(`log groups for profile ${profile} must be an array of non-empty strings`);
+    }
+    out[profile] = [...groups];
+  }
+  return out;
+}
+
 export interface StsLike {
   send(cmd: unknown): Promise<any>;
 }
@@ -98,6 +114,11 @@ function fail(code: string): never {
   throw new Error(code);
 }
 
+// Validation codes the caller may see. Anything else (AWS errors) stays masked.
+export const CALLER_VISIBLE_ERRORS: ReadonlySet<string> = new Set([
+  "invalid_args", "invalid_window", "log_group_not_granted", "op_not_allowed", "query_not_owned", "role_map_mismatch",
+]);
+
 function arnAccount(arn: string): string | undefined {
   // arn:aws:iam::<account>:role/<name>
   if (!/^arn:aws:iam::\d{12}:role\//.test(arn)) return undefined;
@@ -126,8 +147,10 @@ function reqInt(v: unknown, min: number, max: number): number {
   return v;
 }
 
-function optLimit(v: unknown, max: number): number | undefined {
-  if (v === undefined) return undefined;
+// An omitted limit defaults to the cap, so AWS-side defaults (e.g. 10k rows or
+// 10k events) never apply to a call.
+function optLimit(v: unknown, max: number): number {
+  if (v === undefined) return max;
   return reqInt(v, 1, max);
 }
 
@@ -168,7 +191,7 @@ export function planLogsOp(
   nowSec: number,
 ): LogsPlan {
   // Deny by default: a profile with no configured log groups reaches no Logs
-  // op at all, including name discovery.
+  // op at all, including DescribeLogGroups.
   if (allowedGroups.length === 0) fail("log_group_not_granted");
   switch (op) {
     case "StartQuery": {
@@ -177,6 +200,8 @@ export function planLogsOp(
         fail("invalid_args");
       }
       const logGroupNames = names.map((n) => allowedGroup(n, allowedGroups));
+      // queryLanguage is deliberately not set: the default (Logs Insights QL) keeps
+      // log group selection on logGroupNames, not in a SQL/PPL FROM clause.
       const queryString = reqString(args.queryString, LOGS_LIMITS.maxQueryStringChars);
       const { startTime, endTime } = timeWindow(args, nowSec);
       const limit = optLimit(args.limit, LOGS_LIMITS.maxResults);
@@ -223,12 +248,21 @@ export function planLogsOp(
       };
     }
     case "DescribeLogGroups": {
-      // Discovery only: names of groups matching a prefix. No tags, no policy.
+      // Names only, and only inside the granted namespace: the prefix must be a
+      // prefix of a configured group name, and results are filtered back to the
+      // configured names. Group names come from server config; this op does not
+      // enumerate the account.
       const prefix = reqString(args.logGroupNamePrefix, LOGS_LIMITS.maxPrefixChars, LOGS_LIMITS.minPrefixChars);
+      if (!allowedGroups.some((g) => g.startsWith(prefix))) fail("log_group_not_granted");
       const limit = optLimit(args.limit, LOGS_LIMITS.maxDescribeResults);
       return {
         command: new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, limit }),
-        shape: (out) => ({ logGroups: (out.logGroups ?? []).map((g: any) => ({ logGroupName: g.logGroupName })) }),
+        shape: (out) => ({
+          logGroups: (out.logGroups ?? [])
+            .map((g: any) => g.logGroupName)
+            .filter((n: unknown): n is string => typeof n === "string" && allowedGroups.includes(n))
+            .map((n: string) => ({ logGroupName: n })),
+        }),
       };
     }
     default:
@@ -244,6 +278,11 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
   const baseSts: StsLike = opts.sts
     ?? new STSClient({ region: opts.region, credentials: fromIni({ profile: opts.baseProfile ?? "mcp-host" }) });
   const logGroupsFor = opts.logGroupsFor ?? (() => []);
+  // Query ids this server started, mapped to the profile that started them.
+  // GetQueryResults/StopQuery only act on ids owned by the caller's profile.
+  // Bounded: the oldest entry is evicted past MAX_TRACKED_QUERIES.
+  const MAX_TRACKED_QUERIES = 1000;
+  const queryOwners = new Map<string, string>();
 
   function sessionName(profile: string): string {
     // RoleSessionName is capped at 64 chars by STS.
@@ -302,6 +341,7 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
   }
 
   return {
+    _cacheSize: () => cache.size,
     async invoke(grant: Grant, op: string, args: Record<string, unknown> = {}) {
       if (!READ_ONLY_OPS.has(op)) {
         log("warn", "aws.op.refused", { op, reason: "not_read_only" });
@@ -319,6 +359,11 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
       const logsPlan = LOGS_OPS.has(op)
         ? planLogsOp(op, args, logGroupsFor(grant), Math.floor(now() / 1000))
         : undefined;
+      if ((op === "GetQueryResults" || op === "StopQuery")
+          && queryOwners.get(String(args.queryId)) !== grant.profile) {
+        log("warn", "aws.query.refused", { op, reason: "query_not_owned", profile: grant.profile });
+        fail("query_not_owned");
+      }
 
       const entry = await sessionFor(grant.profile);
       if (!logsPlan) {
@@ -327,8 +372,13 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
         return { Account: out.Account, Arn: out.Arn, UserId: out.UserId };
       }
       const out = await logsFor(entry).send(logsPlan.command);
+      if (op === "StartQuery" && typeof out?.queryId === "string") {
+        queryOwners.set(out.queryId, grant.profile);
+        if (queryOwners.size > MAX_TRACKED_QUERIES) {
+          queryOwners.delete(queryOwners.keys().next().value as string);
+        }
+      }
       return logsPlan.shape(out);
     },
-    _cacheSize: () => cache.size,
   };
 }

@@ -5,6 +5,7 @@
 // fleet-wide (account, profile) allowlist. No bearer token handling here.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { authorize, buildPolicyIndex, type Grant } from "./policy.ts";
+import { CALLER_VISIBLE_ERRORS } from "./aws.ts";
 
 export interface AwsResolver {
   // Server-side only: maps an allowed (account, profile) grant to a credential-scoped call.
@@ -18,6 +19,15 @@ export interface ServerOptions {
 }
 
 const MAX_BODY = 64 * 1024;
+// Per-op args, with units. Times are epoch SECONDS (converted to ms for FilterLogEvents).
+const LOGS_ARGS_DOC = [
+  "StartQuery: {logGroupNames: string[1..5], queryString: string<=4000, startTime, endTime (epoch s), limit?: 1..1000 (default 1000)}",
+  "GetQueryResults: {queryId}",
+  "StopQuery: {queryId}  (only ids started by the same profile)",
+  "FilterLogEvents: {logGroupName, startTime, endTime (epoch s), filterPattern?<=1000 chars, limit?: 1..1000 (default 1000)}",
+  "DescribeLogGroups: {logGroupNamePrefix: string>=3 chars, limit?: 1..50 (default 50)}",
+  "Windows: endTime > startTime, <= 7 days, not more than 60 s in the future. Log groups must be granted to the profile.",
+].join("\n");
 const TOOL = "aws_invoke";
 
 function readBody(req: IncomingMessage, limit: number): Promise<string> {
@@ -82,7 +92,7 @@ export function createMcpServer(opts: ServerOptions): Server {
           account: { type: "string", pattern: "^\\d{12}$" },
           profile: { type: "string" },
           op: { type: "string" },
-          args: { type: "object" },
+          args: { type: "object", description: LOGS_ARGS_DOC },
         }},
       }]}});
     }
@@ -105,8 +115,10 @@ export function createMcpServer(opts: ServerOptions): Server {
       try {
         const out = await opts.aws.invoke(decision.grant, a.op, (a.args && typeof a.args === "object") ? a.args : {});
         return send(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out) }] } });
-      } catch {
-        return send(res, 200, { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "upstream error" }] } });
+      } catch (e) {
+        const code = (e as Error).message;
+        const text = CALLER_VISIBLE_ERRORS.has(code) ? code : "upstream error";
+        return send(res, 200, { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } });
       }
     }
     return send(res, 200, rpcError(id, -32601, "method not found"));
