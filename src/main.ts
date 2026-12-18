@@ -8,9 +8,12 @@
 //   MCP_AWS_POLICY_FILE     JSON: [{ "account": "123456789012", "profile": "mcp-tools" }]
 //   MCP_AWS_ROLE_MAP_FILE   JSON: { "mcp-hub":     "arn:aws:iam::...:role/McpAwsHub",
 //                                    "mcp-tools":  "arn:aws:iam::...:role/McpAwsReadOnly" }
+//   MCP_AWS_LOG_GROUPS_FILE JSON (optional): { "mcp-tools": ["/dev/event-log"] }
+//                           Per-profile CloudWatch Logs groups. Absent or unlisted
+//                           profile = no log groups reachable (deny by default).
 import { readFileSync } from "node:fs";
 import { createMcpServer } from "./server.ts";
-import { createAwsResolver } from "./aws.ts";
+import { createAwsResolver, parseLogGroupMap } from "./aws.ts";
 import { log } from "./redact.ts";
 
 function need(name: string): string {
@@ -28,11 +31,16 @@ if (!Object.values(roleMap).includes(hubRoleArn)) {
   throw new Error("hub role missing from role map");
 }
 
+const logGroupMap: Record<string, string[]> = process.env.MCP_AWS_LOG_GROUPS_FILE
+  ? parseLogGroupMap(readJson(process.env.MCP_AWS_LOG_GROUPS_FILE))
+  : {};
+
 const aws = createAwsResolver({
   region: need("MCP_AWS_REGION"),
   sourceIdentity: need("MCP_AWS_SOURCE_IDENTITY"),
   hubRoleArn,
   baseProfile: process.env.MCP_AWS_BASE_PROFILE ?? "mcp-host",
+  logGroupsFor: (grant) => (Object.hasOwn(logGroupMap, grant.profile) ? logGroupMap[grant.profile] : []),
   roleArnFor: (profile: string) => {
     const arn = roleMap[profile];
     if (!arn) throw new Error("no_role_mapping");

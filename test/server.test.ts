@@ -2,11 +2,17 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { createMcpServer, type AwsResolver } from "../src/server.ts";
+import { CALLER_VISIBLE_ERRORS } from "../src/aws.ts";
 
 const A = "169011556980", B = "477582241276";
 const calls: string[] = [];
 const aws: AwsResolver = {
-  async invoke(g, op) { calls.push(`${g.account}/${g.profile}/${op}`); return { ok: true }; },
+  async invoke(g, op, args) {
+    calls.push(`${g.account}/${g.profile}/${op}`);
+    if (op === "Boom") throw new Error("AccessDenied: arn:aws:iam::1:role/secret");
+    if (op === "Validate") throw new Error(String(args.code));
+    return { ok: true };
+  },
 };
 const grants = [
   { account: A, profile: "mcp-tools" },
@@ -125,4 +131,19 @@ test("notifications/initialized accepted with 202", async () => {
 test("unknown method -> -32601", async () => {
   const j = await (await rpc({ jsonrpc: "2.0", id: 5, method: "nope" })).json();
   assert.equal(j.error.code, -32601);
+});
+
+test("negative: validation codes reach the caller", async () => {
+  for (const code of ["invalid_window", "log_group_not_granted", "invalid_args"]) {
+    const j = await (await callTool({ account: A, profile: "mcp-tools", op: "Validate", args: { code } })).json();
+    assert.equal(j.result.isError, true);
+    assert.equal(j.result.content[0].text, code);
+  }
+});
+
+test("negative: AWS errors stay masked", async () => {
+  const j = await (await callTool({ account: A, profile: "mcp-tools", op: "Boom" })).json();
+  assert.equal(j.result.content[0].text, "upstream error");
+  assert.ok(CALLER_VISIBLE_ERRORS.has("invalid_window"));
+  assert.ok(!CALLER_VISIBLE_ERRORS.has("AccessDenied"));
 });
