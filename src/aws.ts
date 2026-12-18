@@ -3,6 +3,8 @@
 //
 //   base access key (mcp-host profile in ~/.aws) --AssumeRole--> McpAwsHub
 //   hub session --AssumeRole--> McpAwsReadOnly in the grant's account
+//                                (or McpAwsLogs for Logs ops, when the
+//                                 profile's account opted in via the tag)
 //   final session --> the requested read-only op
 //
 // Both hops are stamped with SourceIdentity so CloudTrail ties every call to
@@ -10,8 +12,9 @@
 // are cached separately and refreshed before expiry. Nothing is logged.
 //
 // CloudWatch Logs ops are narrow: every argument is validated before any AWS
-// call, log groups must be in the per-profile allowlist (deny by default),
-// and time windows and result sizes are bounded. No pass-through of input.
+// call, log groups must be in the per-profile allowlist unless the profile's
+// account opted in (tag -> its own Logs role, then every group), and time
+// windows and result sizes stay bounded. No pass-through of input.
 import { STSClient, AssumeRoleCommand, GetCallerIdentityCommand } from "@aws-sdk/client-sts";
 import {
   CloudWatchLogsClient,
@@ -72,6 +75,22 @@ export function parseLogGroupMap(raw: unknown): Record<string, string[]> {
   return out;
 }
 
+// Every value must be a role ARN string so a YAML/JSON typo can never become
+// an assumeable principal shaped like an object.
+export function parseLogsRoleMap(raw: unknown): Record<string, string> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("MCP_AWS_LOGS_ROLE_MAP_FILE must be a JSON object");
+  }
+  const out: Record<string, string> = {};
+  for (const [profile, arn] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof arn !== "string" || arnAccount(arn) === undefined) {
+      throw new Error(`logs role for profile ${profile} must be an iam role ARN`);
+    }
+    out[profile] = arn;
+  }
+  return out;
+}
+
 export interface StsLike {
   send(cmd: unknown): Promise<any>;
 }
@@ -92,7 +111,12 @@ export interface AwsResolverOptions {
   sourceIdentity: string;                       // stamped on every AssumeRole ("devpi06")
   hubRoleArn: string;                           // hop-1 role ARN, server-side config
   roleArnFor: (profile: string) => string;      // profile -> target role ARN, server-side config
-  logGroupsFor?: (grant: Grant) => readonly string[]; // profile -> allowed log group names; default deny-all
+  // Profile -> role ARN for Logs ops (the account opted in via the
+  // `lazybaer:mcp-logs` tag). Absent/undefined = the historical read-only role
+  // with the explicit group allowlist; the tagged role reaches the whole
+  // account's log groups, still under the same query/result limits.
+  logsRoleArnFor?: (profile: string) => string | undefined;
+  logGroupsFor?: (grant: Grant) => readonly string[]; // profile -> explicit group allowlist; empty = tag decides
   baseProfile?: string;                         // ~/.aws credentials profile for the base key (default "mcp-host")
   sts?: StsLike;                                // injectable for tests: hop-1 client over base creds
   sessionClient?: (creds: SessionCreds) => StsLike;  // injectable: client over hop-1 creds (issues hop 2)
@@ -124,6 +148,7 @@ function arnAccount(arn: string): string | undefined {
   if (!/^arn:aws:iam::\d{12}:role\//.test(arn)) return undefined;
   return arn.split(":")[4];
 }
+export { arnAccount };
 
 function validCreds(c: any): SessionCreds | undefined {
   if (!c?.AccessKeyId || !c?.SecretAccessKey || !c?.SessionToken || !c?.Expiration) return undefined;
@@ -173,8 +198,11 @@ function timeWindow(args: Record<string, unknown>, nowSec: number): { startTime:
   return { startTime, endTime };
 }
 
-function allowedGroup(name: unknown, allowed: readonly string[]): string {
-  if (typeof name !== "string" || !allowed.includes(name)) fail("log_group_not_granted");
+function allowedGroup(name: unknown, allowed: readonly string[] | undefined): string {
+  // `allowed` undefined = the whole account (tagged opt-in); an array must
+  // contain the name exactly.
+  if (typeof name !== "string") fail("log_group_not_granted");
+  if (allowed && !allowed.includes(name)) fail("log_group_not_granted");
   return name;
 }
 
@@ -184,15 +212,17 @@ interface LogsPlan {
 }
 
 // Build the one permitted command for a Logs op, or throw before any AWS call.
+// `allowedGroups` is the profile's explicit group names, or undefined for the
+// whole account (tag opt-in). An empty array denies everything.
 export function planLogsOp(
   op: string,
   args: Record<string, unknown>,
-  allowedGroups: readonly string[],
+  allowedGroups: readonly string[] | undefined,
   nowSec: number,
 ): LogsPlan {
-  // Deny by default: a profile with no configured log groups reaches no Logs
-  // op at all, including DescribeLogGroups.
-  if (allowedGroups.length === 0) fail("log_group_not_granted");
+  // Deny by default: a profile with no configured log groups and no tag opt-in
+  // reaches no Logs op at all, including DescribeLogGroups.
+  if (allowedGroups !== undefined && allowedGroups.length === 0) fail("log_group_not_granted");
   switch (op) {
     case "StartQuery": {
       const names = args.logGroupNames;
@@ -248,19 +278,31 @@ export function planLogsOp(
       };
     }
     case "DescribeLogGroups": {
-      // Names only, and only inside the granted namespace: the prefix must be a
-      // prefix of a configured group name, and results are filtered back to the
-      // configured names. Group names come from server config; this op does not
-      // enumerate the account.
+      // Names only, capped results. In explicit-allowlist mode the prefix must
+      // name part of a configured group and results are filtered back to the
+      // configured names (it does not enumerate outside of them). In
+      // tag-opted-in mode the whole account's group names flow through.
       const prefix = reqString(args.logGroupNamePrefix, LOGS_LIMITS.maxPrefixChars, LOGS_LIMITS.minPrefixChars);
-      if (!allowedGroups.some((g) => g.startsWith(prefix))) fail("log_group_not_granted");
+      if (allowedGroups !== undefined) {
+        if (!allowedGroups.some((g) => g.startsWith(prefix))) fail("log_group_not_granted");
+        const limit = optLimit(args.limit, LOGS_LIMITS.maxDescribeResults);
+        return {
+          command: new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, limit }),
+          shape: (out) => ({
+            logGroups: (out.logGroups ?? [])
+              .map((g: any) => g.logGroupName)
+              .filter((n: unknown): n is string => typeof n === "string" && allowedGroups.includes(n))
+              .map((n: string) => ({ logGroupName: n })),
+          }),
+        };
+      }
       const limit = optLimit(args.limit, LOGS_LIMITS.maxDescribeResults);
       return {
         command: new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, limit }),
         shape: (out) => ({
           logGroups: (out.logGroups ?? [])
             .map((g: any) => g.logGroupName)
-            .filter((n: unknown): n is string => typeof n === "string" && allowedGroups.includes(n))
+            .filter((n: unknown): n is string => typeof n === "string")
             .map((n: string) => ({ logGroupName: n })),
         }),
       };
@@ -289,6 +331,15 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
     return `mcp-aws-${profile.slice(0, 40)}-${now()}`;
   }
 
+  // The caller-visible Logs reach of a grant: an explicit allowlist always
+  // narrows; with none configured, the tag opt-in opens the whole account and
+  // an unlisted profile stays denied.
+  function allowedGroupsFor(grant: Grant, logsArn: string | undefined): readonly string[] | undefined {
+    const explicit = logGroupsFor(grant);
+    if (explicit.length > 0) return explicit;
+    return logsArn ? undefined : [];
+  }
+
   async function assume(client: StsLike, roleArn: string, name: string): Promise<SessionCreds> {
     const out = await client.send(new AssumeRoleCommand({
       RoleArn: roleArn,
@@ -315,19 +366,20 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
     return client;
   }
 
-  // Hop 2: hub session -> McpAwsReadOnly in the grant's account.
-  async function sessionFor(profile: string): Promise<Cached> {
-    const hit = cache.get(profile);
+  // Hop 2: hub session -> the target role in the grant's account (the
+  // read-only role, or the logs role for Logs ops). Read-only and logs
+  // sessions are cached apart so the two never bleed into each other.
+  async function sessionFor(profile: string, roleArn: string, cacheKey: string): Promise<Cached> {
+    const hit = cache.get(cacheKey);
     if (hit && hit.expiresAt - now() > skew) return hit;
-    const roleArn = opts.roleArnFor(profile);
     const hub = await hubClient();
     const creds = await assume(hub, roleArn, sessionName(profile));
-    log("info", "aws.session.refreshed", { profile, expiresAt: creds.expiration.toISOString() });
+    log("info", "aws.session.refreshed", { profile, role: roleArn.split(":role/")[1], expiresAt: creds.expiration.toISOString() });
     const client = opts.identityClient
       ? opts.identityClient(creds)
       : new STSClient({ region: opts.region, credentials: creds });
     const entry: Cached = { client, creds, expiresAt: creds.expiration.getTime() };
-    cache.set(profile, entry);
+    cache.set(cacheKey, entry);
     return entry;
   }
 
@@ -347,17 +399,23 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
         log("warn", "aws.op.refused", { op, reason: "not_read_only" });
         throw new Error("op_not_allowed");
       }
-      const roleArn = opts.roleArnFor(grant.profile);
-      // Defense in depth: the role map must agree with the grant's account so
+      // Logs ops ride the logs-capable role when the profile's account opted in
+      // (tag provisioned it); everything else, and any non-opted profile, rides
+      // the read-only role.
+      const logsArn = LOGS_OPS.has(op) ? opts.logsRoleArnFor?.(grant.profile) : undefined;
+      const targetArn = logsArn ?? opts.roleArnFor(grant.profile);
+      // Defense in depth: the role maps must agree with the grant's account so
       // a role-map typo can never send a session to the wrong account.
-      if (arnAccount(roleArn) !== grant.account) {
-        log("warn", "aws.invoke.refused", { reason: "role_map_mismatch", account: grant.account, profile: grant.profile });
+      if (arnAccount(targetArn) !== grant.account) {
+        log("warn", "aws.invoke.refused", { reason: "role_map_mismatch", account: grant.account, profile: grant.profile, role: logsArn ? "logs" : "readonly" });
         throw new Error("role_map_mismatch");
       }
 
-      // Validate everything before any STS or Logs call.
+      // Validate everything before any STS or Logs call. An opted-in profile
+      // with no explicit group list reaches every group (undefined); an opt-in
+      // with a list keeps the narrower set.
       const logsPlan = LOGS_OPS.has(op)
-        ? planLogsOp(op, args, logGroupsFor(grant), Math.floor(now() / 1000))
+        ? planLogsOp(op, args, allowedGroupsFor(grant, logsArn), Math.floor(now() / 1000))
         : undefined;
       if ((op === "GetQueryResults" || op === "StopQuery")
           && queryOwners.get(String(args.queryId)) !== grant.profile) {
@@ -365,7 +423,7 @@ export function createAwsResolver(opts: AwsResolverOptions): AwsResolver & { _ca
         fail("query_not_owned");
       }
 
-      const entry = await sessionFor(grant.profile);
+      const entry = await sessionFor(grant.profile, targetArn, logsArn ? `logs:${grant.profile}` : grant.profile);
       if (!logsPlan) {
         const out = await entry.client.send(new GetCallerIdentityCommand({}));
         // Return only non-secret identity fields.

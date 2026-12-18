@@ -26,7 +26,7 @@ const LOGS_ARGS_DOC = [
   "StopQuery: {queryId}  (only ids started by the same profile)",
   "FilterLogEvents: {logGroupName, startTime, endTime (epoch s), filterPattern?<=1000 chars, limit?: 1..1000 (default 1000)}",
   "DescribeLogGroups: {logGroupNamePrefix: string>=3 chars, limit?: 1..50 (default 50)}",
-  "Windows: endTime > startTime, <= 7 days, not more than 60 s in the future. Log groups must be granted to the profile.",
+  "Windows: endTime > startTime, <= 7 days, not more than 60 s in the future. Log groups: an explicit allowlist if the profile has one; any group in the account when the profile opted in.",
 ].join("\n");
 const TOOL = "aws_invoke";
 
@@ -87,7 +87,7 @@ export function createMcpServer(opts: ServerOptions): Server {
     if (msg.method === "tools/list") {
       return send(res, 200, { jsonrpc: "2.0", id, result: { tools: [{
         name: TOOL,
-        description: "Invoke a read-only AWS operation under a fleet-allowed (account, profile). Ops: GetCallerIdentity; CloudWatch Logs StartQuery, GetQueryResults, StopQuery, FilterLogEvents, DescribeLogGroups (log groups must be allowlisted per profile; time windows bounded to 7 days). Auth happens at the gateway.",
+        description: "Invoke a read-only AWS operation under a fleet-allowed (account, profile). Ops: GetCallerIdentity; CloudWatch Logs StartQuery, GetQueryResults, StopQuery, FilterLogEvents, DescribeLogGroups (log groups: explicit per-profile allowlist, or any group in a tag-opted-in account; time windows bounded to 7 days). Auth happens at the gateway.",
         inputSchema: { type: "object", required: ["account", "profile", "op"], properties: {
           account: { type: "string", pattern: "^\\d{12}$" },
           profile: { type: "string" },
