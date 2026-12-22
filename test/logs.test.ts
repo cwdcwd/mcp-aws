@@ -10,7 +10,10 @@ const DEV_GROUP = "/town/dev/event-log";
 const NOW = 1_800_000_000_000; // ms
 const NOW_S = NOW / 1000;
 
-function harness(logOut: (cmd: any) => any = () => ({})) {
+function harness(
+  logOut: (cmd: any) => any = () => ({}),
+  cfg: { logsArnFor?: (profile: string) => string | undefined } = {},
+) {
   const calls: string[] = [];
   const logCmds: any[] = [];
   let serial = 0;
@@ -39,6 +42,7 @@ function harness(logOut: (cmd: any) => any = () => ({})) {
     hubRoleArn: HUB_ARN,
     roleArnFor: () => TOOLS_ARN,
     logGroupsFor: (g) => (g.profile === "mcp-tools" ? [DEV_GROUP] : []),
+    logsRoleArnFor: cfg.logsArnFor,
     sts: sts as any,
     sessionClient: () => sts as any,
     identityClient: () => sts as any,
@@ -217,4 +221,78 @@ test("negative: substring of a granted group name is not a granted group", async
   await assert.rejects(h.r.invoke(TOOLS, "FilterLogEvents", { logGroupName: "/town", ...window }), /log_group_not_granted/);
   await assert.rejects(h.r.invoke(TOOLS, "FilterLogEvents", { logGroupName: "/", ...window }), /log_group_not_granted/);
   assert.deepEqual(h.calls, []);
+});
+
+// ---- logs-capable role (account-level opt-in via the tag) ----
+
+const LOGS_ARN = "arn:aws:iam::169011556980:role/McpAwsLogs";
+const optedIn = () => harness(() => ({}), { logsArnFor: (p) => (p === "mcp-tools" ? LOGS_ARN : undefined) });
+
+test("opted-in profile routes Logs ops through the logs role, not the read-only role", async () => {
+  const h = optedIn();
+  await h.r.invoke(TOOLS, "StartQuery", { logGroupNames: [DEV_GROUP], queryString: "fields 1", ...window });
+  assert.deepEqual(h.calls, [`assume:${HUB_ARN}`, `assume:${LOGS_ARN}`, "logs:StartQueryCommand"]);
+});
+
+test("opted-in profile's identity op still uses the read-only role, with sessions kept apart", async () => {
+  const h = optedIn();
+  await h.r.invoke(TOOLS, "GetCallerIdentity", {});
+  await h.r.invoke(TOOLS, "StartQuery", { logGroupNames: [DEV_GROUP], queryString: "fields 1", ...window });
+  await h.r.invoke(TOOLS, "GetCallerIdentity", {});
+  assert.deepEqual(h.calls, [
+    `assume:${HUB_ARN}`, `assume:${TOOLS_ARN}`, "sts:send",
+    `assume:${LOGS_ARN}`, "logs:StartQueryCommand", "sts:send",
+  ]);
+});
+
+test("opted-in profile without a group list reaches any log group (tag = the whole account)", async () => {
+  const h = harness(() => ({ queryId: "q-all-1" }), { logsArnFor: () => LOGS_ARN });
+  const other: { account: string; profile: string } = { account: "169011556980", profile: "mcp-other" };
+  const out: any = await h.r.invoke(other, "StartQuery", { logGroupNames: ["/some/other/group"], queryString: "fields 1", ...window });
+  assert.deepEqual(out, { queryId: "q-all-1" });
+  assert.deepEqual(h.logCmds[0].input.logGroupNames, ["/some/other/group"]);
+  await h.r.invoke(other, "DescribeLogGroups", { logGroupNamePrefix: "/zzz" }); // no log_group_not_granted though no group is configured
+});
+
+test("DescribeLogGroups on an opted-in profile returns the account's groups unfiltered", async () => {
+  const h = harness(() => ({ logGroups: [{ logGroupName: DEV_GROUP }, { logGroupName: "/prod/not-configured" }] }), { logsArnFor: () => LOGS_ARN });
+  const other: { account: string; profile: string } = { account: "169011556980", profile: "mcp-other" };
+  const out: any = await h.r.invoke(other, "DescribeLogGroups", { logGroupNamePrefix: "/prod" });
+  // The stub returns both groups regardless of prefix; the point is that
+  // neither is filtered back to a configured name.
+  assert.deepEqual(out, { logGroups: [{ logGroupName: DEV_GROUP }, { logGroupName: "/prod/not-configured" }] });
+});
+
+test("not opted in: the explicit allowlist scope still goes through the read-only role", async () => {
+  // mcp-tools has an allowlist but logsArnFor leaves it undefined -> historical scoped mode
+  const h = harness(() => ({ queryId: "q-legacy" }));
+  await h.r.invoke(TOOLS, "StartQuery", { logGroupNames: [DEV_GROUP], queryString: "fields 1", ...window });
+  assert.deepEqual(h.calls, [`assume:${HUB_ARN}`, `assume:${TOOLS_ARN}`, "logs:StartQueryCommand"]);
+});
+
+test("logs role in the wrong account fails closed before any STS call", async () => {
+  const h = harness(() => ({}), { logsArnFor: () => "arn:aws:iam::477582241276:role/McpAwsLogs" });
+  await assert.rejects(h.r.invoke(TOOLS, "DescribeLogGroups", { logGroupNamePrefix: "/town" }), /role_map_mismatch/);
+  assert.deepEqual(h.calls, []);
+});
+
+test("not opted in: a profile with no explicit groups stays denied, with no calls", async () => {
+  const h = harness(() => ({}), { logsArnFor: () => undefined });
+  const other: Grant = { account: "169011556980", profile: "mcp-other" };
+  await assert.rejects(h.r.invoke(other, "DescribeLogGroups", { logGroupNamePrefix: "/town" }), /log_group_not_granted/);
+  assert.deepEqual(h.calls, []);
+});
+
+test("all-accounts mode still enforces argument and window validation", () => {
+  assert.throws(() => planLogsOp("FilterLogEvents", { logGroupName: "/town/dev/event-log", startTime: 100, endTime: 100 }, undefined, NOW_S), /invalid_window/);
+  assert.throws(() => planLogsOp("StartQuery", { logGroupNames: [], queryString: "x", ...window }, undefined, NOW_S), /invalid_args/);
+});
+
+test("all-accounts mode keeps query ownership per profile", async () => {
+  const h = harness((cmd) => (cmd.constructor?.name === "StartQueryCommand" ? { queryId: "q-opt-1" } : { success: true }), { logsArnFor: () => LOGS_ARN });
+  await h.r.invoke(TOOLS, "StartQuery", { logGroupNames: [DEV_GROUP], queryString: "fields 1", ...window });
+  const other: Grant = { account: "169011556980", profile: "mcp-other" };
+  await assert.rejects(h.r.invoke(other, "StopQuery", { queryId: "q-opt-1" }), /query_not_owned/);
+  const out: any = await h.r.invoke(TOOLS, "StopQuery", { queryId: "q-opt-1" });
+  assert.equal(out.success, true);
 });
